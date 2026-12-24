@@ -95,17 +95,17 @@ class Arm64Asm:
     def movz(self, rd: int, imm16: int, shift: int = 0) -> None:
         hw = shift // 16
         assert shift in (0, 16, 32, 48)
-        self.emit(0xD2800000 | (hw << 21) | ((imm16 & 0xFFFF) << 5) | _check_reg(rd))
+        self.emit(0xD2800000 | (hw << 21) | ((imm16 & 0xFFFF) << 5) | _check_reg(rd, allow_31=False))
 
     def movk(self, rd: int, imm16: int, shift: int = 0) -> None:
         hw = shift // 16
         assert shift in (0, 16, 32, 48)
-        self.emit(0xF2800000 | (hw << 21) | ((imm16 & 0xFFFF) << 5) | _check_reg(rd))
+        self.emit(0xF2800000 | (hw << 21) | ((imm16 & 0xFFFF) << 5) | _check_reg(rd, allow_31=False))
 
     def movn(self, rd: int, imm16: int, shift: int = 0) -> None:
         hw = shift // 16
         assert shift in (0, 16, 32, 48)
-        self.emit(0x92800000 | (hw << 21) | ((imm16 & 0xFFFF) << 5) | _check_reg(rd))
+        self.emit(0x92800000 | (hw << 21) | ((imm16 & 0xFFFF) << 5) | _check_reg(rd, allow_31=False))
 
     def mov_imm64(self, rd: int, val: int) -> None:
         """Load any 64-bit integer constant in 1-4 instructions."""
@@ -190,33 +190,48 @@ class Arm64Asm:
 
     def mul(self, rd: int, rn: int, rm: int) -> None:
         # MADD Xd, Xn, Xm, XZR
-        self.emit(0x9B007C00 | (_check_reg(rm) << 16) | (_check_reg(rn) << 5) | _check_reg(rd))
+        self.emit(
+            0x9B007C00
+            | (_check_reg(rm, allow_31=False) << 16)
+            | (_check_reg(rn, allow_31=False) << 5)
+            | _check_reg(rd, allow_31=False)
+        )
 
     def madd(self, rd: int, rn: int, rm: int, ra: int) -> None:
         w = (
             0x9B000000
-            | (_check_reg(rm) << 16)
-            | (_check_reg(ra) << 10)
-            | (_check_reg(rn) << 5)
-            | _check_reg(rd)
+            | (_check_reg(rm, allow_31=False) << 16)
+            | (_check_reg(ra, allow_31=False) << 10)
+            | (_check_reg(rn, allow_31=False) << 5)
+            | _check_reg(rd, allow_31=False)
         )
         self.emit(w)
 
     def msub(self, rd: int, rn: int, rm: int, ra: int) -> None:
         w = (
             0x9B008000
-            | (_check_reg(rm) << 16)
-            | (_check_reg(ra) << 10)
-            | (_check_reg(rn) << 5)
-            | _check_reg(rd)
+            | (_check_reg(rm, allow_31=False) << 16)
+            | (_check_reg(ra, allow_31=False) << 10)
+            | (_check_reg(rn, allow_31=False) << 5)
+            | _check_reg(rd, allow_31=False)
         )
         self.emit(w)
 
     def udiv(self, rd: int, rn: int, rm: int) -> None:
-        self.emit(0x9AC00800 | (_check_reg(rm) << 16) | (_check_reg(rn) << 5) | _check_reg(rd))
+        self.emit(
+            0x9AC00800
+            | (_check_reg(rm, allow_31=False) << 16)
+            | (_check_reg(rn, allow_31=False) << 5)
+            | _check_reg(rd, allow_31=False)
+        )
 
     def sdiv(self, rd: int, rn: int, rm: int) -> None:
-        self.emit(0x9AC00C00 | (_check_reg(rm) << 16) | (_check_reg(rn) << 5) | _check_reg(rd))
+        self.emit(
+            0x9AC00C00
+            | (_check_reg(rm, allow_31=False) << 16)
+            | (_check_reg(rn, allow_31=False) << 5)
+            | _check_reg(rd, allow_31=False)
+        )
 
     def and_reg(self, rd: int, rn: int, rm: int) -> None:
         self.emit(0x8A000000 | (_check_reg(rm) << 16) | (_check_reg(rn) << 5) | _check_reg(rd))
@@ -246,19 +261,20 @@ class Arm64Asm:
         assert 1 <= shift <= 63
         immr = (-shift) & 63
         imms = 63 - shift
-        self.emit(0xD3400000 | (immr << 16) | (imms << 10) | (_check_reg(rn) << 5) | _check_reg(rd))
+        self.emit(
+            0xD3400000 | (immr << 16) | (imms << 10) | (_check_reg(rn, allow_31=False) << 5) | _check_reg(rd, allow_31=False)
+        )
 
     def lsr_imm(self, rd: int, rn: int, shift: int) -> None:
         # UBFM Xd, Xn, #shift, #63
         assert 1 <= shift <= 63
-        self.emit(0xD340FC00 | (shift << 16) | (_check_reg(rn) << 5) | _check_reg(rd))
+        self.emit(0xD340FC00 | (shift << 16) | (_check_reg(rn, allow_31=False) << 5) | _check_reg(rd, allow_31=False))
 
     def ror_imm(self, rd: int, rn: int, shift: int) -> None:
         # EXTR Xd, Xn, Xn, #shift
         assert 0 <= shift <= 63
-        self.emit(
-            0x93C00000 | (_check_reg(rn) << 16) | (shift << 10) | (_check_reg(rn) << 5) | _check_reg(rd)
-        )
+        r_n = _check_reg(rn, allow_31=False)
+        self.emit(0x93C00000 | (r_n << 16) | (shift << 10) | (r_n << 5) | _check_reg(rd, allow_31=False))
 
     def neg(self, rd: int, rm: int) -> None:
         self.sub(rd, XZR, rm)
@@ -266,23 +282,31 @@ class Arm64Asm:
     def asr_imm(self, rd: int, rn: int, shift: int) -> None:
         # SBFM Xd, Xn, #shift, #63
         assert 1 <= shift <= 63
-        self.emit(0x9340FC00 | (shift << 16) | (_check_reg(rn) << 5) | _check_reg(rd))
+        self.emit(0x9340FC00 | (shift << 16) | (_check_reg(rn, allow_31=False) << 5) | _check_reg(rd, allow_31=False))
 
     def ubfx(self, rd: int, rn: int, lsb: int, width: int) -> None:
         # UBFM Xd, Xn, #lsb, #(lsb + width - 1)
         assert 0 <= lsb < 64 and 1 <= width <= 64 - lsb
         imms = lsb + width - 1
-        self.emit(0xD3400000 | (lsb << 16) | (imms << 10) | (_check_reg(rn) << 5) | _check_reg(rd))
+        self.emit(
+            0xD3400000 | (lsb << 16) | (imms << 10) | (_check_reg(rn, allow_31=False) << 5) | _check_reg(rd, allow_31=False)
+        )
 
     def cset(self, rd: int, cond: str) -> None:
         """CSET Xd, cond (CSINC Xd, XZR, XZR, invert(cond))."""
         inv_cc = COND[cond.lower()] ^ 1
-        self.emit(0x9A9F07E0 | (inv_cc << 12) | _check_reg(rd))
+        self.emit(0x9A9F07E0 | (inv_cc << 12) | _check_reg(rd, allow_31=False))
 
     def csel(self, rd: int, rn: int, rm: int, cond: str) -> None:
         """CSEL Xd, Xn, Xm, cond."""
         cc = COND[cond.lower()]
-        self.emit(0x9A800000 | (_check_reg(rm) << 16) | (cc << 12) | (_check_reg(rn) << 5) | _check_reg(rd))
+        self.emit(
+            0x9A800000
+            | (_check_reg(rm, allow_31=False) << 16)
+            | (cc << 12)
+            | (_check_reg(rn, allow_31=False) << 5)
+            | _check_reg(rd, allow_31=False)
+        )
 
     # ---------------- Memory (Integer, FP64 Scalar, NEON 128-bit Q) ----------------
 
@@ -609,11 +633,11 @@ class Arm64Asm:
 
     def fmov_d_x(self, dd: int, xn: int) -> None:
         """FMOV Dd, Xn (raw 64-bit bit-copy X -> D)."""
-        self.emit(0x9E670000 | (_check_reg(xn) << 5) | _check_reg(dd))
+        self.emit(0x9E670000 | (_check_reg(xn, allow_31=False) << 5) | _check_reg(dd))
 
     def fmov_x_d(self, xd: int, dn: int) -> None:
         """FMOV Xd, Dn (raw 64-bit bit-copy D -> X)."""
-        self.emit(0x9E660000 | (_check_reg(dn) << 5) | _check_reg(xd))
+        self.emit(0x9E660000 | (_check_reg(dn) << 5) | _check_reg(xd, allow_31=False))
 
     def fmov_d(self, dd: int, dn: int) -> None:
         self.emit(0x1E604000 | (_check_reg(dn) << 5) | _check_reg(dd))
@@ -688,11 +712,11 @@ class Arm64Asm:
 
     def mrs_cntvct(self, xd: int) -> None:
         """MRS Xd, CNTVCT_EL0 (Apple Silicon fixed-frequency monotonic hardware timer)."""
-        self.emit(0xD53BE040 | _check_reg(xd))
+        self.emit(0xD53BE040 | _check_reg(xd, allow_31=False))
 
     def mrs_cntfrq(self, xd: int) -> None:
         """MRS Xd, CNTFRQ_EL0 (hardware timer frequency in Hz)."""
-        self.emit(0xD53BE000 | _check_reg(xd))
+        self.emit(0xD53BE000 | _check_reg(xd, allow_31=False))
 
     def fcmp_d(self, dn: int, dm: int) -> None:
         self.emit(0x1E602000 | (_check_reg(dm) << 16) | (_check_reg(dn) << 5))

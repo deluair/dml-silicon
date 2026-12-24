@@ -1,8 +1,9 @@
 /*
- * Strict-IEEE Scalar C Baseline for `dml-silicon` (compiled with `clang -O3 -mcpu=native -lm`).
+ * Portable C Baseline for `dml-silicon` (compiled with `clang -O3 -mcpu=native -lm`).
  *
- * Exact same algorithm as `dist/dml_arm64` and `baselines/c/dml_c_simd.c`, using scalar
- * IEEE-754 left-to-right FP64 reduction loops (no `-ffast-math`, no `<arm_neon.h>`).
+ * Exact same algorithm as `dist/dml_arm64` and `baselines/c/dml_c_simd.c` using portable C
+ * loops (no `-ffast-math`, no explicit `<arm_neon.h>` intrinsics; `clang -O3` auto-vectorizes
+ * inner loops).
  */
 
 #include <fcntl.h>
@@ -142,7 +143,7 @@ static uint64_t cd_lasso_cov(
             const double *row = gram + j * p_pad;
             double g_jj = row[j];
             double denom = g_jj + l2;
-            if (!(denom >= 0.0)) exit(6);
+            if (!is_finite_f64(denom) || !(denom >= 0.0)) exit(6);
             double old_b = beta[j];
             double rho = c_vec[j] - g_vec[j] + g_jj * old_b;
             double new_b = 0.0;
@@ -172,6 +173,10 @@ static uint64_t cd_lasso_cov(
         if (iters >= max_iter) {
             exit(7);
         }
+        if (iters + 1 >= max_iter) {
+            /* Only 1 sweep remaining in budget: run full KKT sweep directly */
+            continue;
+        }
 
         /* Active-set inner sweeps until convergence on active coordinates */
         for (;;) {
@@ -181,7 +186,7 @@ static uint64_t cd_lasso_cov(
                 const double *row = gram + j * p_pad;
                 double g_jj = row[j];
                 double denom = g_jj + l2;
-                if (!(denom >= 0.0)) exit(6);
+                if (!is_finite_f64(denom) || !(denom >= 0.0)) exit(6);
                 double old_b = beta[j];
                 double rho = c_vec[j] - g_vec[j] + g_jj * old_b;
                 double new_b = 0.0;
@@ -205,11 +210,11 @@ static uint64_t cd_lasso_cov(
                 }
             }
             iters++;
-            if (act_rel < tol) {
-                break; /* Re-check full KKT optimality */
-            }
             if (iters >= max_iter) {
                 exit(7);
+            }
+            if (act_rel < tol || iters + 1 >= max_iter) {
+                break; /* Re-check full KKT optimality within remaining budget */
             }
         }
     }
@@ -426,8 +431,11 @@ static int compute_plr_score(
         num += dt * yt;
         den += dt * dt;
     }
-    if (!(den > 1e-14)) return -1;
+    if (!is_finite_f64(den) || !(den > 1e-14) || !is_finite_f64(num) || !is_finite_f64(sse_y)) {
+        return -1;
+    }
     double theta = num / den;
+    if (!is_finite_f64(theta)) return -1;
     double s_psi2 = 0.0;
     for (uint64_t i = 0; i < n; i++) {
         double yt = yc[i] - l_hat[i];
@@ -439,8 +447,11 @@ static int compute_plr_score(
     if (!is_finite_f64(s_psi2) || !(s_psi2 >= 0.0)) return -1;
     double norm_psi = sqrt(s_psi2);
     double se = norm_psi / den;
+    if (!is_finite_f64(se)) return -1;
     if (out_u_row) {
-        double inv_norm = (norm_psi > 0.0) ? (1.0 / norm_psi) : 0.0;
+        if (!is_finite_f64(norm_psi) || !(norm_psi > 0.0)) return -1;
+        double inv_norm = 1.0 / norm_psi;
+        if (!is_finite_f64(inv_norm)) return -1;
         for (uint64_t i = 0; i < n; i++) {
             out_u_row[i] *= inv_norm;
         }
@@ -502,10 +513,10 @@ int main(int argc, char **argv) {
         return 2;
     }
 
-    /* Overflow-safe expected payload length */
+    /* Overflow-safe exact expected payload length (rejects both truncated and trailing bytes) */
     uint64_t expected = 96ULL + 8ULL * n + 8ULL * n + 8ULL * n * p + 8ULL * g_len + 8ULL * g_len +
                         s_splits * n;
-    if ((uint64_t)fsize < expected) {
+    if ((uint64_t)fsize != expected) {
         munmap(mapped, fsize);
         return 2;
     }
@@ -799,7 +810,7 @@ int main(int argc, char **argv) {
     double theta_q25 = sorted_quantile(sort_buf, s_splits, 0.25);
     double theta_q75 = sorted_quantile(sort_buf, s_splits, 0.75);
 
-    /* Chernozhukov et al. (2018) Eq. (3.13) median SE */
+    /* Chernozhukov et al. (2018) Definition 3.3, Eq. (3.14) median SE */
     for (uint64_t s = 0; s < s_splits; s++) {
         double diff = split_thetas[s] - theta_med;
         sort_buf[s] = split_ses[s] * split_ses[s] + diff * diff;

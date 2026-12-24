@@ -2,7 +2,9 @@
   "dataset": "SIPP 1991 401(k) Eligibility & Net Financial Assets (sipp1991)",
   "data_provenance": "PRIMARY_PUBLIC_EMPIRICAL",
   "source_url": "https://raw.githubusercontent.com/VC2015/DMLonGitHub/master/sipp1991.dta",
-  "upstream_dta_sha256": "ad6665fc5722f12771b9cfd0fe1f5ea616dcd9d877db325e2ce3552eaef9979d",
+  "upstream_dta_sha256": "1123d5f0abf6adae1d8e200f756d2a22b0ce0ce30cb228e69342a0098e57b4b2",
+  "preprocessing_note": "Full-sample X-only covariate standardization, polynomial/spline orthogonalization, and interior quantile knot placement are computed once prior to cross-fitting (no Y or D labels used).",
+  "main_g_note": "g=6 (lambda_y=140, lambda_d=0.0014) is the shared middle-grid regularization point evaluated across all S=100 repeated splits; split-0 5-fold CV RMSE minima occur at g=3 (Y) and g=7 (D).",
   "dimensions": {
     "n_obs": 9915,
     "p_features": 64,

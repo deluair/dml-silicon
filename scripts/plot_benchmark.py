@@ -114,7 +114,7 @@ def main() -> None:
         color=amber,
         linestyle="--",
         linewidth=1.4,
-        label=f"100-Split Median ATE: +USD {theta_med:.2f}k (SE {se_cc:.2f}k)",
+        label=f"100-Split Median PLR θ̃: +USD {theta_med:.2f}k (SE {se_cc:.2f}k)",
     )
     ax1.plot(lam_y, g_theta, color=teal, linewidth=2.2, marker="o", markersize=5.5, label="Split-0 PLR Path θ̂(λ)")
     ax1.scatter(
@@ -125,23 +125,23 @@ def main() -> None:
         zorder=5,
         edgecolors="#0D1117",
         linewidths=1.0,
-        label=f"Primary Penalty (λ_y={lam_y[main_g]:.0f}, λ_d={data['dataset']['lambda_d_grid'][main_g]:.4f})",
+        label=f"100-Split Grid Point g={main_g} (λ_y={lam_y[main_g]:.0f}, λ_d={data['dataset']['lambda_d_grid'][main_g]:.4f})",
     )
 
     ax1.grid(True, which="major", linestyle="--", linewidth=0.6, color=grid_col, alpha=0.85)
     ax1.set_axisbelow(True)
     ax1.set_xlabel("Outcome Lasso Penalty λ_y (log scale, sparse → dense)", fontsize=9.8, fontweight="bold")
-    ax1.set_ylabel("401(k) Eligibility Effect on Net Financial Assets ($k)", fontsize=9.8, fontweight="bold")
-    ax1.set_ylim(4.8, 13.6)
+    ax1.set_ylabel("PLR 401(k) Eligibility Effect on Net Financial Assets ($k)", fontsize=9.6, fontweight="bold")
+    ax1.set_ylim(2.2, 13.5)
     ax1.set_title("Neyman-Orthogonal PLR Stability & Simultaneous Multiplier Band", fontsize=10.4, fontweight="bold", pad=10)
-    ax1.legend(loc="lower left", frameon=True, facecolor="#1F2631", edgecolor=grid_col, fontsize=7.6)
+    ax1.legend(loc="lower right", frameon=True, facecolor="#1F2631", edgecolor=grid_col, fontsize=7.5)
 
     # ---- Right Panel: 4-Engine Interleaved Runtime Comparison ----
     engines = [
         f"Raw ARM64+NEON\n({bin_kb:.1f} KB, 0 libc)",
         "Matched 2×4 NEON-C\n(clang -O3 + arm_neon.h)",
-        "Scalar Strict-IEEE C\n(clang -O3 -mcpu=native)",
-        "Python Oracle\n(DoubleML + sklearn)",
+        "Portable C (clang -O3)\n(auto-vectorized, no intrinsics)",
+        "Python Oracle (1-thread)\n(DoubleML + sklearn, cold-start)",
     ]
     comp_ms = [
         b_arm["compute_ms_median"],
@@ -231,10 +231,10 @@ def main() -> None:
     fig.text(
         0.5,
         0.022,
-        "Source: SIPP 1991 401(k) dataset (VC2015/DMLonGitHub sipp1991.dta, N=9,915, P=64 orthogonalized spline/polynomial/interaction dictionary).\n"
-        "ARM64 & C engines share single-pass fold SYRK + active-set covariance CD + SplitMix64 bootstrap; Python uses official DoubleMLPLR + sklearn.Lasso.",
+        "Source: SIPP 1991 401(k) dataset (VC2015/DMLonGitHub sipp1991.dta, N=9,915, P=64 X-only preprocessed dictionary); PLR identifies variance-weighted effect under conditional exogeneity given X.\n"
+        "Native engines share fold-subtraction SYRK + warm-started active-set CD (1,080 fits); Python cold-starts 1,090 sklearn.Lasso fits (1-thread BLAS, tol=1e-13).",
         ha="center",
-        fontsize=7.5,
+        fontsize=7.4,
         color=muted,
     )
 

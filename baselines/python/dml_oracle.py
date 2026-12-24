@@ -7,7 +7,7 @@ Reads a `DML1` binary tensor and runs:
      multiplier bootstrap (B Rademacher draws via SplitMix64).
   2. Phase 2 (S repeated sample-splits): Official `DoubleMLPLR(n_folds=K, n_rep=S)` at `main_g`
      (with direct closed-form Ridge fallback when `l1_ratio == 0.0`), reporting both
-     Chernozhukov et al. (2018) Eq. (3.13) `se_med_ccddhnr` and `DoubleML` `se_med_dml`.
+     Chernozhukov et al. (2018) Definition 3.3 Eq. (3.14) `se_med_ccddhnr` and `DoubleML` `se_med_dml`.
 """
 
 from __future__ import annotations
@@ -60,7 +60,7 @@ def load_dml1(path: pathlib.Path) -> dict:
         raise SystemExit(2)
 
     expected = 96 + 8 * n_obs + 8 * n_obs + 8 * n_obs * p_dim + 8 * g_len + 8 * g_len + s_splits * n_obs
-    if len(raw) < expected:
+    if len(raw) != expected:
         raise SystemExit(2)
 
     off = 96
@@ -155,14 +155,20 @@ def plr_score(y: np.ndarray, d: np.ndarray, l_hat: np.ndarray, m_hat: np.ndarray
     yt = y - l_hat
     dt = d - m_hat
     den = float(np.dot(dt, dt))
-    if not math.isfinite(den) or den <= 1e-14:
+    num = float(np.dot(dt, yt))
+    sse_y = float(np.dot(yt, yt))
+    if not (math.isfinite(den) and den > 1e-14 and math.isfinite(num) and math.isfinite(sse_y)):
         raise SystemExit(6)
-    theta = float(np.dot(dt, yt) / den)
+    theta = num / den
+    if not math.isfinite(theta):
+        raise SystemExit(6)
     psi = (yt - theta * dt) * dt
     s_psi2 = float(np.dot(psi, psi))
-    if not math.isfinite(s_psi2):
+    if not math.isfinite(s_psi2) or s_psi2 < 0.0:
         raise SystemExit(6)
     se = math.sqrt(s_psi2) / den if s_psi2 > 0.0 else 0.0
+    if not math.isfinite(se):
+        raise SystemExit(6)
     return theta, se, psi
 
 
@@ -224,10 +230,9 @@ def main() -> None:
         grid_theta[g] = th
         grid_se[g] = se
         norm_psi = math.sqrt(float(np.dot(psi, psi)))
-        if norm_psi > 0.0:
-            u_mat[g] = psi / norm_psi
-        else:
-            u_mat[g] = 0.0
+        if not math.isfinite(norm_psi) or norm_psi <= 0.0:
+            raise SystemExit(6)
+        u_mat[g] = psi / norm_psi
 
     cv_best_y = int(np.argmin(grid_rmse_y))
     cv_best_d = int(np.argmin(grid_rmse_d))

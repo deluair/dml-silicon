@@ -6,11 +6,16 @@ Primary source:
   "Double/debiased machine learning for treatment and structural parameters."
   The Econometrics Journal, 21(1), C1-C68.
   Official replication file: https://raw.githubusercontent.com/VC2015/DMLonGitHub/master/sipp1991.dta
-  (identical URL used by `doubleml.datasets.fetch_401K`).
+  (same upstream VC2015/DMLonGitHub sipp1991.dta repository file used by `doubleml.datasets.fetch_401K`).
+
+Usage:
+  python3 scripts/prepare_data.py --verify   # Default: read-only verification against pinned manifest
+  python3 scripts/prepare_data.py --refresh  # Explicitly download, verify upstream SHA-256, and rebuild
 """
 
 from __future__ import annotations
 
+import argparse
 import hashlib
 import json
 import pathlib
@@ -23,16 +28,18 @@ import pandas as pd
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 DATA_DIR = ROOT / "data"
 RAW_DTA_URL = "https://raw.githubusercontent.com/VC2015/DMLonGitHub/master/sipp1991.dta"
+EXPECTED_UPSTREAM_DTA_SHA256 = "1123d5f0abf6adae1d8e200f756d2a22b0ce0ce30cb228e69342a0098e57b4b2"
 CSV_PATH = DATA_DIR / "sipp1991_401k.csv"
 BIN_PATH = DATA_DIR / "dml_401k.bin"
 MANIFEST_PATH = DATA_DIR / "manifest.json"
 
 DML1_MAGIC = int.from_bytes(b"DML1\x00\x00\x00\x00", "little")
 
-# Canonical 9-point descending regularization sensitivity grid around 5-fold CV optimum (g=6)
+# Canonical 9-point descending regularization sensitivity grid spanning split-0 CV minima
+# (5-fold split-0 CV RMSE minima lie at g=3 [lam_y=550] for Y and g=7 [lam_d=0.0009] for D).
 LAM_Y_GRID = np.array([2500.0, 1500.0, 900.0, 550.0, 350.0, 220.0, 140.0, 90.0, 60.0], dtype=np.float64)
 LAM_D_GRID = np.array([0.025, 0.015, 0.009, 0.0055, 0.0035, 0.0022, 0.0014, 0.0009, 0.0006], dtype=np.float64)
-MAIN_G = 6  # 5-fold CV optimum on orthogonalized spline/polynomial dictionary
+MAIN_G = 6  # Shared middle-grid point evaluated across all S=100 splits (between Y CV min g=3 and D CV min g=7)
 K_FOLDS = 5
 S_SPLITS = 100
 B_BOOT = 2000
@@ -48,7 +55,11 @@ def sha256_file(path: pathlib.Path) -> str:
 
 
 def build_feature_dictionary(df: pd.DataFrame) -> tuple[np.ndarray, list[str]]:
-    """Construct the P=64 full-rank orthogonalized polynomial + spline + interaction dictionary."""
+    """Construct the P=64 full-rank orthogonalized polynomial + spline + interaction dictionary.
+
+    Note: Covariate standardization, polynomial/spline orthogonalization, and interior quantile
+    knots are estimated on the full sample of X only (no Y or D labels used) prior to cross-fitting.
+    """
     cont_cols = ["age", "inc", "educ", "fsize"]
     bin_cols = ["marr", "twoearn", "db", "pira", "hown"]
 
@@ -194,20 +205,52 @@ def pack_dml1(
         fh.write(f_arr.tobytes())
 
 
-def main() -> None:
+def verify_manifest() -> None:
+    """Read-only verification of committed CSV, BIN, and pinned upstream SHA-256 in manifest.json."""
+    if not MANIFEST_PATH.exists():
+        raise SystemExit(f"Missing manifest: {MANIFEST_PATH}")
+    meta = json.loads(MANIFEST_PATH.read_text(encoding="utf-8"))
+    if meta.get("upstream_dta_sha256") != EXPECTED_UPSTREAM_DTA_SHA256:
+        raise SystemExit(
+            f"Upstream .dta SHA-256 mismatch in manifest: {meta.get('upstream_dta_sha256')} != "
+            f"{EXPECTED_UPSTREAM_DTA_SHA256}"
+        )
+    for rel, info in meta["files"].items():
+        p = ROOT / rel
+        if not p.exists():
+            raise SystemExit(f"Missing file listed in manifest: {rel}")
+        raw = p.read_bytes()
+        if len(raw) != info["bytes"]:
+            raise SystemExit(f"Size mismatch for {rel}: {len(raw)} != {info['bytes']}")
+        got_sha = hashlib.sha256(raw).hexdigest()
+        if got_sha != info["sha256"]:
+            raise SystemExit(f"SHA-256 mismatch for {rel}: {got_sha} != {info['sha256']}")
+    print(
+        f"Verified manifest read-only ({len(meta['files'])} files, "
+        f"upstream_dta_sha256={EXPECTED_UPSTREAM_DTA_SHA256[:16]}...)."
+    )
+
+
+def refresh_data() -> None:
+    """Explicitly download upstream sipp1991.dta, verify pinned SHA-256, and rebuild CSV/BIN/manifest."""
     DATA_DIR.mkdir(parents=True, exist_ok=True)
-    if not CSV_PATH.exists():
-        tmp_dta = DATA_DIR / "_sipp1991_tmp.dta"
+    tmp_dta = DATA_DIR / "_sipp1991_tmp.dta"
+    try:
         urllib.request.urlretrieve(RAW_DTA_URL, tmp_dta)
         raw_dta_sha = sha256_file(tmp_dta)
+        if raw_dta_sha != EXPECTED_UPSTREAM_DTA_SHA256:
+            raise SystemExit(
+                f"Downloaded upstream sipp1991.dta SHA-256 {raw_dta_sha} does not match "
+                f"pinned {EXPECTED_UPSTREAM_DTA_SHA256}; aborting refresh."
+            )
         df = pd.read_stata(tmp_dta)
-        tmp_dta.unlink()
-        # Deterministic LF CSV export
-        csv_text = df.to_csv(index=False, lineterminator="\n")
-        CSV_PATH.write_bytes(csv_text.encode("utf-8"))
-    else:
-        df = pd.read_csv(CSV_PATH)
-        raw_dta_sha = "ad6665fc5722f12771b9cfd0fe1f5ea616dcd9d877db325e2ce3552eaef9979d"
+    finally:
+        if tmp_dta.exists():
+            tmp_dta.unlink()
+
+    # Deterministic LF CSV export
+    csv_text = df.to_csv(index=False, lineterminator="\n")
+    CSV_PATH.write_bytes(csv_text.encode("utf-8"))
 
     assert len(df) == 9915, f"Expected 9915 rows in SIPP 1991, got {len(df)}"
     y = df["net_tfa"].to_numpy(dtype=np.float64)
@@ -248,6 +291,14 @@ def main() -> None:
         "data_provenance": "PRIMARY_PUBLIC_EMPIRICAL",
         "source_url": RAW_DTA_URL,
         "upstream_dta_sha256": raw_dta_sha,
+        "preprocessing_note": (
+            "Full-sample X-only covariate standardization, polynomial/spline orthogonalization, and "
+            "interior quantile knot placement are computed once prior to cross-fitting (no Y or D labels used)."
+        ),
+        "main_g_note": (
+            "g=6 (lambda_y=140, lambda_d=0.0014) is the shared middle-grid regularization point evaluated "
+            "across all S=100 repeated splits; split-0 5-fold CV RMSE minima occur at g=3 (Y) and g=7 (D)."
+        ),
         "dimensions": {
             "n_obs": n_obs,
             "p_features": int(x_mat.shape[1]),
@@ -284,6 +335,18 @@ def main() -> None:
     print(f"Wrote {CSV_PATH} ({CSV_PATH.stat().st_size:,} B, sha256={manifest['files']['data/sipp1991_401k.csv']['sha256'][:16]}...)")
     print(f"Wrote {BIN_PATH} ({BIN_PATH.stat().st_size:,} B, sha256={manifest['files']['data/dml_401k.bin']['sha256'][:16]}...)")
     print(f"Wrote {MANIFEST_PATH} (N={n_obs}, P={x_mat.shape[1]}, K={K_FOLDS}, G={len(LAM_Y_GRID)}, S={S_SPLITS}, B={B_BOOT}, cond(X)={cond_x:.2f})")
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description="Verify or explicitly refresh SIPP 1991 401(k) DML1 artifacts.")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--verify", action="store_true", help="Read-only checksum verification against manifest.json (default).")
+    mode.add_argument("--refresh", action="store_true", help="Download upstream .dta, verify SHA-256, and rebuild artifacts.")
+    args = parser.parse_args()
+    if args.refresh:
+        refresh_data()
+    else:
+        verify_manifest()
 
 
 if __name__ == "__main__":

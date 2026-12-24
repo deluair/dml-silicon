@@ -8,7 +8,7 @@ Emits a standalone macOS Apple Silicon Mach-O executable directly from pure Pyth
   - 2x4 register-tiled 8-accumulator NEON SYRK (`S_XX^(k) = X_val_k' X_val_k`)
   - 4-wide NEON covariance-update active-set coordinate-descent Lasso / Elastic-Net / Ridge
   - 2x4 register-tiled 8-accumulator NEON simultaneous multiplier bootstrap GEMM (`B = 2,000`)
-  - Robinson PLR Neyman-orthogonal score + S repeated sample-splits (Chernozhukov et al. 2018 Eq. 3.13 + DoubleML)
+  - Robinson PLR Neyman-orthogonal score + S repeated sample-splits (Chernozhukov et al. 2018 Definition 3.3 Eq. 3.14 + DoubleML)
 """
 
 from __future__ import annotations
@@ -841,7 +841,13 @@ def emit_cd_lasso_cov_subroutine(asm: Arm64Asm) -> None:
 
         asm.ldr_d_reg_lsl3(1, 5, 27)  # d1 = g_jj
         asm.fadd_d(3, 1, 11)  # d3 = denom = g_jj + l2
-        # Check denom >= 0.0 (ordered! NaN or negative -> exit 6)
+        # Check denom finite and >= 0.0 (ordered! +Inf, NaN, or negative -> exit 6)
+        asm.fmov_x_d(4, 3)
+        asm.ubfx(4, 4, 52, 11)
+        asm.cmp_imm(4, 0x7FF)
+        asm.b_cond("ne", f"{tag}_denom_fin")
+        emit_exit(asm, 6)
+        asm.label(f"{tag}_denom_fin")
         asm.fcmp_d_zero(3)
         asm.b_cond("ge", f"{tag}_denom_ok")
         emit_exit(asm, 6)
@@ -913,18 +919,29 @@ def emit_cd_lasso_cov_subroutine(asm: Arm64Asm) -> None:
     asm.b_cond("mi", "_cd_converged")  # Ordered strictly-less (< tol); NaN never passes!
     asm.ldr(4, ST, OFF_MAX_ITER)
     asm.cmp(28, 4)
-    asm.b_cond("lo", "_cd_active_loop")
+    asm.b_cond("lo", "_cd_chk_active")
     emit_exit(asm, 7)  # Explicit non-convergence exit
+
+    asm.label("_cd_chk_active")
+    asm.add_imm(5, 28, 1)
+    asm.cmp(5, 4)
+    asm.b_cond("hs", "_cd_outer")  # Only 1 sweep left in budget -> run full KKT sweep directly
 
     asm.label("_cd_active_loop")
     _emit_coord_sweep("_cd_act", check_active=True)
     asm.add_imm(28, 28, 1)
-    asm.fcmp_d(8, 13)
-    asm.b_cond("mi", "_cd_outer")  # Active set converged -> re-verify full KKT
     asm.ldr(4, ST, OFF_MAX_ITER)
     asm.cmp(28, 4)
-    asm.b_cond("lo", "_cd_active_loop")
-    emit_exit(asm, 7)
+    asm.b_cond("lo", "_cd_act_chk_conv")
+    emit_exit(asm, 7)  # Strictly enforce total sweep count <= max_iter
+
+    asm.label("_cd_act_chk_conv")
+    asm.fcmp_d(8, 13)
+    asm.b_cond("mi", "_cd_outer")  # Active set converged -> re-verify full KKT
+    asm.add_imm(5, 28, 1)
+    asm.cmp(5, 4)
+    asm.b_cond("hs", "_cd_outer")  # Only 1 sweep left in budget -> run full KKT sweep directly
+    asm.b("_cd_active_loop")
 
     asm.label("_cd_converged")
     asm.mov(0, 28)
@@ -1037,7 +1054,18 @@ def emit_compute_plr_score_subroutine(asm: Arm64Asm) -> None:
     asm.b("_plr_l1")
     asm.label("_plr_l1_done")
 
-    # Ordered check den > 1e-14 (NaN fails!)
+    def _emit_check_f64_finite(d_reg: int, ok_lbl: str) -> None:
+        asm.fmov_x_d(7, d_reg)
+        asm.ubfx(8, 7, 52, 11)
+        asm.cmp_imm(8, 0x7FF)
+        asm.b_cond("ne", ok_lbl)
+        emit_exit(asm, 6)
+        asm.label(ok_lbl)
+
+    # Require finite den, num, sse_y and ordered den > 1e-14 (rejects +Inf, NaN, and <= 1e-14)
+    _emit_check_f64_finite(1, "_plr_den_fin")
+    _emit_check_f64_finite(0, "_plr_num_fin")
+    _emit_check_f64_finite(2, "_plr_ssey_fin")
     asm.ldr_d_lit(7, "_c_eps14")
     asm.fcmp_d(1, 7)
     asm.b_cond("gt", "_plr_den_ok")
@@ -1045,6 +1073,7 @@ def emit_compute_plr_score_subroutine(asm: Arm64Asm) -> None:
     asm.label("_plr_den_ok")
 
     asm.fdiv_d(8, 0, 1)  # d8 = theta = num / den
+    _emit_check_f64_finite(8, "_plr_theta_fin")
     asm.str_d(8, ST, OFF_TMP_THETA)
 
     # rmse_y = sqrt(sse_y / N), rmse_d = sqrt(den / N)
@@ -1079,12 +1108,7 @@ def emit_compute_plr_score_subroutine(asm: Arm64Asm) -> None:
     asm.label("_plr_l2_done")
 
     # Check s_psi2 finite and >= 0.0
-    asm.fmov_x_d(7, 0)
-    asm.ubfx(8, 7, 52, 11)
-    asm.cmp_imm(8, 0x7FF)
-    asm.b_cond("ne", "_plr_psi_fin")
-    emit_exit(asm, 6)
-    asm.label("_plr_psi_fin")
+    _emit_check_f64_finite(0, "_plr_psi_fin")
     asm.fcmp_d_zero(0)
     asm.b_cond("ge", "_plr_psi_ge0")
     emit_exit(asm, 6)
@@ -1092,15 +1116,19 @@ def emit_compute_plr_score_subroutine(asm: Arm64Asm) -> None:
 
     asm.fsqrt_d(0, 0)  # d0 = norm_psi
     asm.fdiv_d(2, 0, 1)  # se = norm_psi / den
+    _emit_check_f64_finite(2, "_plr_se_fin")
     asm.str_d(2, ST, OFF_TMP_SE)
 
     asm.cbz(2, "_plr_done")
-    asm.eor_v16b(3, 3, 3)  # inv_norm = 0.0
+    # Studentized bootstrap requires strictly positive finite score norm (reject undefined 0/0)
+    _emit_check_f64_finite(0, "_plr_np_fin")
     asm.fcmp_d_zero(0)
-    asm.b_cond("le", "_plr_scale_u")
+    asm.b_cond("gt", "_plr_np_gt0")
+    emit_exit(asm, 6)
+    asm.label("_plr_np_gt0")
     asm.ldr_d_lit(4, "_c_one")
     asm.fdiv_d(3, 4, 0)
-    asm.label("_plr_scale_u")
+    _emit_check_f64_finite(3, "_plr_invn_fin")
     asm.movz(6, 0)
     asm.label("_plr_u_loop")
     asm.cmp(6, 3)
@@ -1742,7 +1770,7 @@ def build_dml_arm64(out_path: pathlib.Path) -> dict:
     asm.add(6, 6, 7)  # end_ptr
     asm.sub(6, 6, 20)  # expected_bytes
     asm.cmp(21, 6)
-    asm.b_cond("hs", "_hdr_size_ok")
+    asm.b_cond("eq", "_hdr_size_ok")  # Exact length match (rejects truncated & trailing bytes)
     emit_exit(asm, 2)
     asm.label("_hdr_size_ok")
 
@@ -2500,7 +2528,7 @@ def build_dml_arm64(out_path: pathlib.Path) -> dict:
     asm.b("_p3_s_loop")
     asm.label("_p3_s_done")
 
-    # 5. Aggregate across S splits: median, mean, min, max, q25, q75, CCDDHNR Eq(3.13) SE, DoubleML SE
+    # 5. Aggregate across S splits: median, mean, min, max, q25, q75, CCDDHNR Def 3.3 Eq(3.14) SE, DoubleML SE
     asm.ldr(20, ST, OFF_S)
     asm.ldr(21, ST, OFF_SPLIT_THETAS)
     asm.ldr(22, ST, OFF_SPLIT_SES)
@@ -2539,7 +2567,7 @@ def build_dml_arm64(out_path: pathlib.Path) -> dict:
         asm.bl("_sorted_quantile")
         asm.str_d(0, ST, out_off)
 
-    # CCDDHNR Eq. (3.13): sqrt(median(se_s^2 + (theta_s - theta_med)^2))
+    # CCDDHNR Definition 3.3, Eq. (3.14): sqrt(median(se_s^2 + (theta_s - theta_med)^2))
     asm.ldr_d(8, ST, OFF_THETA_MED)
     asm.movz(24, 0)
     asm.label("_agg_cc")

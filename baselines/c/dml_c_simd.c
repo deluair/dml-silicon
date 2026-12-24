@@ -142,7 +142,7 @@ static uint64_t cd_lasso_cov_neon(
             const double *row = gram + j * p_pad;
             double g_jj = row[j];
             double denom = g_jj + l2;
-            if (!(denom >= 0.0)) exit(6);
+            if (!is_finite_f64(denom) || !(denom >= 0.0)) exit(6);
             double old_b = beta[j];
             double rho = c_vec[j] - g_vec[j] + g_jj * old_b;
             double new_b = 0.0;
@@ -170,6 +170,9 @@ static uint64_t cd_lasso_cov_neon(
         if (iters >= max_iter) {
             exit(7);
         }
+        if (iters + 1 >= max_iter) {
+            continue;
+        }
 
         for (;;) {
             double act_rel = 0.0;
@@ -178,7 +181,7 @@ static uint64_t cd_lasso_cov_neon(
                 const double *row = gram + j * p_pad;
                 double g_jj = row[j];
                 double denom = g_jj + l2;
-                if (!(denom >= 0.0)) exit(6);
+                if (!is_finite_f64(denom) || !(denom >= 0.0)) exit(6);
                 double old_b = beta[j];
                 double rho = c_vec[j] - g_vec[j] + g_jj * old_b;
                 double new_b = 0.0;
@@ -200,11 +203,11 @@ static uint64_t cd_lasso_cov_neon(
                 }
             }
             iters++;
-            if (act_rel < tol) {
-                break;
-            }
             if (iters >= max_iter) {
                 exit(7);
+            }
+            if (act_rel < tol || iters + 1 >= max_iter) {
+                break;
             }
         }
     }
@@ -499,8 +502,11 @@ static int compute_plr_score(
         num += dt * yt;
         den += dt * dt;
     }
-    if (!(den > 1e-14)) return -1;
+    if (!is_finite_f64(den) || !(den > 1e-14) || !is_finite_f64(num) || !is_finite_f64(sse_y)) {
+        return -1;
+    }
     double theta = num / den;
+    if (!is_finite_f64(theta)) return -1;
     double s_psi2 = 0.0;
     for (uint64_t i = 0; i < n; i++) {
         double yt = yc[i] - l_hat[i];
@@ -512,8 +518,11 @@ static int compute_plr_score(
     if (!is_finite_f64(s_psi2) || !(s_psi2 >= 0.0)) return -1;
     double norm_psi = sqrt(s_psi2);
     double se = norm_psi / den;
+    if (!is_finite_f64(se)) return -1;
     if (out_u_row) {
-        double inv_norm = (norm_psi > 0.0) ? (1.0 / norm_psi) : 0.0;
+        if (!is_finite_f64(norm_psi) || !(norm_psi > 0.0)) return -1;
+        double inv_norm = 1.0 / norm_psi;
+        if (!is_finite_f64(inv_norm)) return -1;
         for (uint64_t i = 0; i < n; i++) {
             out_u_row[i] *= inv_norm;
         }
@@ -577,7 +586,7 @@ int main(int argc, char **argv) {
 
     uint64_t expected = 96ULL + 8ULL * n + 8ULL * n + 8ULL * n * p + 8ULL * g_len + 8ULL * g_len +
                         s_splits * n;
-    if ((uint64_t)fsize < expected) {
+    if ((uint64_t)fsize != expected) {
         munmap(mapped, fsize);
         return 2;
     }
@@ -910,6 +919,7 @@ int main(int argc, char **argv) {
     double theta_q25 = sorted_quantile(sort_buf, s_splits, 0.25);
     double theta_q75 = sorted_quantile(sort_buf, s_splits, 0.75);
 
+    /* Chernozhukov et al. (2018) Definition 3.3, Eq. (3.14) median SE */
     for (uint64_t s = 0; s < s_splits; s++) {
         double diff = split_thetas[s] - theta_med;
         sort_buf[s] = split_ses[s] * split_ses[s] + diff * diff;

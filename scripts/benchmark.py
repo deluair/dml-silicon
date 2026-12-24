@@ -9,6 +9,8 @@ and writes `data/benchmark_results.json`.
 from __future__ import annotations
 
 import json
+import math
+import os
 import pathlib
 import platform
 import re
@@ -43,12 +45,23 @@ def parse_kv(stdout: str) -> dict[str, float | int]:
     return out
 
 
-def run_engine(cmd: list[str], splits_path: pathlib.Path | None = None) -> tuple[dict[str, float | int], float]:
+def run_engine(
+    cmd: list[str],
+    splits_path: pathlib.Path | None = None,
+    env: dict[str, str] | None = None,
+) -> tuple[dict[str, float | int], float]:
     full_cmd = list(cmd) + ([str(splits_path)] if splits_path is not None else [])
     t0 = time.perf_counter()
-    proc = subprocess.run(full_cmd, capture_output=True, text=True, check=True)
+    proc = subprocess.run(full_cmd, capture_output=True, text=True, check=True, env=env)
     wall_ms = (time.perf_counter() - t0) * 1000.0
     return parse_kv(proc.stdout), wall_ms
+
+
+def nan_max(a: float, b: float) -> float:
+    """NaN-propagating maximum (Python's built-in max(0.0, nan) silently returns 0.0)."""
+    if math.isnan(a) or math.isnan(b):
+        return float("nan")
+    return max(a, b)
 
 
 def get_cpu_name() -> str:
@@ -58,11 +71,12 @@ def get_cpu_name() -> str:
         return platform.machine()
 
 
-def count_neon_insns(binary: pathlib.Path) -> tuple[int, int]:
+def count_neon_insns(binary: pathlib.Path) -> tuple[int, int, int]:
     dis = subprocess.check_output(["otool", "-tvj", str(binary)], text=True)
     insns = [ln for ln in dis.splitlines() if re.match(r"^[0-9a-f]{16}\t", ln)]
     neon_2d = [ln for ln in insns if re.search(r"\b(fmla|fmls|fmul|fadd|fsub|faddp|dup)\.2d\b", ln)]
-    return len(insns), len(neon_2d)
+    fmla_2d = [ln for ln in insns if re.search(r"\bfmla\.2d\b", ln)]
+    return len(insns), len(neon_2d), len(fmla_2d)
 
 
 def main() -> None:
@@ -89,6 +103,17 @@ def main() -> None:
         "python_doubleml": py_cmd,
     }
 
+    py_env = dict(os.environ)
+    py_env.update(
+        {
+            "OPENBLAS_NUM_THREADS": "1",
+            "OMP_NUM_THREADS": "1",
+            "VECLIB_MAXIMUM_THREADS": "1",
+            "MKL_NUM_THREADS": "1",
+            "NUMEXPR_NUM_THREADS": "1",
+        }
+    )
+
     with tempfile.TemporaryDirectory() as tmpdir:
         tmp = pathlib.Path(tmpdir)
         splits_files = {k: tmp / f"{k}_splits.bin" for k in cmds}
@@ -97,7 +122,8 @@ def main() -> None:
         metrics: dict[str, dict[str, float | int]] = {}
         splits_arrays: dict[str, np.ndarray] = {}
         for name, cmd in cmds.items():
-            m, w = run_engine(cmd, splits_files[name])
+            env = py_env if name == "python_doubleml" else None
+            m, w = run_engine(cmd, splits_files[name], env=env)
             metrics[name] = m
             splits_arrays[name] = np.fromfile(splits_files[name], dtype="<f8")
             print(f"[warmup] {name:16s}: compute={float(m['compute_ms']):8.2f} ms, wall={w:8.2f} ms")
@@ -112,13 +138,14 @@ def main() -> None:
             if r < n_py:
                 order.append("python_doubleml")
             for name in order:
-                m, w = run_engine(cmds[name])
+                env = py_env if name == "python_doubleml" else None
+                m, w = run_engine(cmds[name], env=env)
                 comp_runs[name].append(float(m["compute_ms"]))
                 wall_runs[name].append(w)
             print(
                 f"[round {r + 1}/{n_native}] arm64={comp_runs['arm64_neon'][-1]:.2f} ms | "
                 f"c_simd={comp_runs['c_neon_simd'][-1]:.2f} ms | "
-                f"c_scalar={comp_runs['c_clang_o3'][-1]:.2f} ms"
+                f"c_clang_o3={comp_runs['c_clang_o3'][-1]:.2f} ms"
                 + (f" | py={comp_runs['python_doubleml'][-1]:.2f} ms" if r < n_py else "")
             )
 
@@ -154,12 +181,15 @@ def main() -> None:
     scalar_parity: dict[str, dict[str, float]] = {}
     for k in scalar_keys:
         va, vcs, vc, vp = float(arm_m[k]), float(cs_m[k]), float(c_m[k]), float(py_m[k])
+        assert all(math.isfinite(x) for x in (va, vcs, vc, vp)), (
+            f"Non-finite scalar on {k}: arm={va}, c_simd={vcs}, c={vc}, py={vp}"
+        )
         rel_py = abs(va - vp) / max(1.0, abs(vp))
         rel_cs = abs(va - vcs) / max(1.0, abs(vcs))
         rel_c = abs(va - vc) / max(1.0, abs(vc))
-        worst_rel_py = max(worst_rel_py, rel_py)
-        worst_rel_cs = max(worst_rel_cs, rel_cs)
-        worst_rel_c = max(worst_rel_c, rel_c)
+        worst_rel_py = nan_max(worst_rel_py, rel_py)
+        worst_rel_cs = nan_max(worst_rel_cs, rel_cs)
+        worst_rel_c = nan_max(worst_rel_c, rel_c)
         scalar_parity[k] = {
             "arm64_neon": va,
             "c_neon_simd": vcs,
@@ -168,25 +198,40 @@ def main() -> None:
             "abs_vs_py": abs(va - vp),
             "rel_vs_py": rel_py,
             "rel_vs_c_simd": rel_cs,
+            "rel_vs_c": rel_c,
         }
 
     sp_arm = splits_arrays["arm64_neon"]
     sp_cs = splits_arrays["c_neon_simd"]
     sp_c = splits_arrays["c_clang_o3"]
     sp_py = splits_arrays["python_doubleml"]
+    for name, arr in (("arm64_neon", sp_arm), ("c_neon_simd", sp_cs), ("c_clang_o3", sp_c), ("python_doubleml", sp_py)):
+        assert arr.shape == (2 * s_splits,), f"Unexpected splits shape for {name}: {arr.shape}"
+        assert bool(np.all(np.isfinite(arr))), f"Non-finite split estimate in {name}"
     splits_max_rel_py = float(np.max(np.abs(sp_arm - sp_py) / np.maximum(1.0, np.abs(sp_py))))
     splits_max_rel_cs = float(np.max(np.abs(sp_arm - sp_cs) / np.maximum(1.0, np.abs(sp_cs))))
     splits_max_rel_c = float(np.max(np.abs(sp_arm - sp_c) / np.maximum(1.0, np.abs(sp_c))))
 
+    assert math.isfinite(worst_rel_py) and math.isfinite(splits_max_rel_py)
+    assert math.isfinite(worst_rel_cs) and math.isfinite(splits_max_rel_cs)
+    assert math.isfinite(worst_rel_c) and math.isfinite(splits_max_rel_c)
     assert worst_rel_py < 1e-10 and splits_max_rel_py < 1e-10, (
-        f"Parity Class A violated: scalar={worst_rel_py:.3e}, splits={splits_max_rel_py:.3e}"
+        f"Parity Class A vs Python violated: scalar={worst_rel_py:.3e}, splits={splits_max_rel_py:.3e}"
     )
-    assert int(arm_m["cv_best_y"]) == int(py_m["cv_best_y"])
-    assert int(arm_m["cv_best_d"]) == int(py_m["cv_best_d"])
+    assert worst_rel_cs < 1e-12 and splits_max_rel_cs < 1e-12, (
+        f"Parity Class A vs C-SIMD violated: scalar={worst_rel_cs:.3e}, splits={splits_max_rel_cs:.3e}"
+    )
+    assert worst_rel_c < 1e-12 and splits_max_rel_c < 1e-12, (
+        f"Parity Class A vs Portable C violated: scalar={worst_rel_c:.3e}, splits={splits_max_rel_c:.3e}"
+    )
+    for eng_name, eng_m in (("c_neon_simd", cs_m), ("c_clang_o3", c_m), ("python_doubleml", py_m)):
+        assert int(arm_m["cv_best_y"]) == int(eng_m["cv_best_y"]), f"cv_best_y mismatch vs {eng_name}"
+        assert int(arm_m["cv_best_d"]) == int(eng_m["cv_best_d"]), f"cv_best_d mismatch vs {eng_name}"
 
     med_comp = {k: statistics.median(v) for k, v in comp_runs.items()}
     med_wall = {k: statistics.median(v) for k, v in wall_runs.items()}
-    total_insns, neon_2d_count = count_neon_insns(ARM64_BIN)
+    total_insns, neon_2d_count, arm_fmla_2d = count_neon_insns(ARM64_BIN)
+    _, c_neon_2d_count, c_fmla_2d_count = count_neon_insns(C_SCALAR_BIN)
 
     results = {
         "hardware": {
@@ -195,6 +240,7 @@ def main() -> None:
             "os": f"{platform.system()} {platform.release()}",
             "timer_native": "CNTVCT_EL0 / CNTFRQ_EL0 (24 MHz Apple Silicon monotonic counter)",
             "timer_python": "time.perf_counter()",
+            "blas_threads_pinned": 1,
             "native_runs": n_native,
             "python_runs": n_py,
         },
@@ -203,6 +249,9 @@ def main() -> None:
             "bytes": ARM64_BIN.stat().st_size,
             "instruction_count": total_insns,
             "neon_2d_count": neon_2d_count,
+            "fmla_2d_count": arm_fmla_2d,
+            "c_clang_o3_neon_2d_count": c_neon_2d_count,
+            "c_clang_o3_fmla_2d_count": c_fmla_2d_count,
             "external_symbols": 0,
         },
         "dataset": {
@@ -215,7 +264,9 @@ def main() -> None:
         "parity": {
             "class": "A",
             "verified": True,
-            "threshold_rel": 1e-10,
+            "error_metric": "abs(a - b) / max(1.0, abs(b)) (hybrid: relative for |b|>=1, absolute for |b|<1)",
+            "threshold_rel_vs_py": 1e-10,
+            "threshold_rel_vs_c": 1e-12,
             "worst_scalar_rel_vs_py": worst_rel_py,
             "worst_scalar_rel_vs_c_simd": worst_rel_cs,
             "worst_scalar_rel_vs_c": worst_rel_c,
@@ -244,6 +295,8 @@ def main() -> None:
         },
         "ratios": {
             "compute_c_simd_over_arm64": med_comp["c_neon_simd"] / med_comp["arm64_neon"],
+            "compute_arm64_over_c_simd": med_comp["arm64_neon"] / med_comp["c_neon_simd"],
+            "arm64_slowdown_vs_c_simd_pct": (med_comp["arm64_neon"] / med_comp["c_neon_simd"] - 1.0) * 100.0,
             "compute_c_scalar_over_arm64": med_comp["c_clang_o3"] / med_comp["arm64_neon"],
             "compute_py_over_arm64": med_comp["python_doubleml"] / med_comp["arm64_neon"],
             "wall_c_simd_over_arm64": med_wall["c_neon_simd"] / med_wall["arm64_neon"],
