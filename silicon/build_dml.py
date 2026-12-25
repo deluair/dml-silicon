@@ -153,7 +153,7 @@ OFF_XT_OFF_ARR = 0xC10
 def emit_zero_bytes_subroutine(asm: Arm64Asm) -> None:
     """_zero_bytes(x0=ptr, x1=nbytes): zero memory via 32B NEON stp + 8B/1B tails."""
     asm.label("_zero_bytes")
-    asm.eor_v16b(0, 0, 0)
+    asm.movi_v16b(0, 0)
     asm.label("_zb_32")
     asm.cmp_imm(1, 32)
     asm.b_cond("lo", "_zb_8")
@@ -259,13 +259,13 @@ def emit_syrk_neon_2x4_subroutine(asm: Arm64Asm) -> None:
     asm.add(4, 3, 24)
     asm.add(5, 4, 24)
 
-    # Zero 8x 128-bit FP64 accumulators v8..v15
+    # Zero 8x 128-bit FP64 accumulators v8..v15 (movi #0 avoids eor false read dep on Apple Silicon)
     for v in range(8, 16):
-        asm.eor_v16b(v, v, v)
+        asm.movi_v16b(v, 0)
 
     asm.mov(6, 22)  # t_rem = nk_pad
-    asm.label("_syrk_t_loop")
     asm.cbz(6, "_syrk_t_done")
+    asm.label("_syrk_t_loop")
 
     asm.ldp_q_post(0, 1, 0, 32)  # a0[t..t+3]
     asm.ldp_q_post(2, 3, 1, 32)  # a1[t..t+3]
@@ -294,8 +294,8 @@ def emit_syrk_neon_2x4_subroutine(asm: Arm64Asm) -> None:
     asm.fmla_2d(14, 3, 17)
     asm.fmla_2d(15, 3, 19)
 
-    asm.sub_imm(6, 6, 4)
-    asm.b("_syrk_t_loop")
+    asm.subs_imm(6, 6, 4)
+    asm.b_cond("ne", "_syrk_t_loop")
 
     asm.label("_syrk_t_done")
     # Horizontal pairwise sums into d0..d7
@@ -398,17 +398,43 @@ def emit_build_split_fold_stats_subroutine(asm: Arm64Asm) -> None:
     asm.add_imm(2, ST, OFF_XT_OFF_ARR)
     asm.str_reg_lsl3(26, 2, 27)
 
-    # Zero entire xtk slice (p_pad * nkp * 8 bytes) cleanly so tail & pad cols are 0.0
+    # Zero only tail padding [nk..nkp) for active rows [0..P-1] and full pad rows [P..P_pad-1]
+    # Matches baselines/c/dml_c_simd.c instead of zeroing the entire ~1 MB xtk slice before scatter.
+    asm.movi_v16b(0, 0)
+    asm.cmp(28, 4)
+    asm.b_cond("hs", "_bfs_zxt_padrows")
+    asm.ldr(5, ST, OFF_XT_ALL)
+    asm.add(5, 5, 26, shift_lsl=3)  # x5 = xtk
+    asm.lsl_imm(6, 4, 3)  # x6 = nkp * 8 (row stride)
+    asm.movz(7, 0)  # j = 0
+    asm.label("_bfs_zxt_j")
+    asm.mov(8, 28)  # t = nk
+    asm.label("_bfs_zxt_t")
+    asm.str_d_reg_lsl3(0, 5, 8)
+    asm.add_imm(8, 8, 1)
+    asm.cmp(8, 4)
+    asm.b_cond("lo", "_bfs_zxt_t")
+    asm.add(5, 5, 6)
+    asm.add_imm(7, 7, 1)
+    asm.cmp(7, 22)
+    asm.b_cond("lo", "_bfs_zxt_j")
+    asm.label("_bfs_zxt_padrows")
+    asm.cmp(22, 23)
+    asm.b_cond("hs", "_bfs_zxt_done")
     asm.ldr(0, ST, OFF_XT_ALL)
     asm.add(0, 0, 26, shift_lsl=3)
-    asm.mul(1, 23, 4)
+    asm.mul(5, 22, 4)
+    asm.add(0, 0, 5, shift_lsl=3)  # &xtk[P * nkp]
+    asm.sub(1, 23, 22)
+    asm.mul(1, 1, 4)
     asm.lsl_imm(1, 1, 3)
     asm.bl("_zero_bytes")
-
-    # Zero tail slots of y_val_all & d_val_all for [off + nk .. off + nkp)
     asm.add_imm(2, ST, OFF_NK_PAD_ARR)
     asm.ldr_reg_lsl3(4, 2, 27)  # reload nkp
-    asm.eor_v16b(0, 0, 0)
+    asm.label("_bfs_zxt_done")
+
+    # Zero tail slots of y_val_all & d_val_all for [off + nk .. off + nkp)
+    asm.movi_v16b(0, 0)
     asm.ldr(5, ST, OFF_Y_VAL_ALL)
     asm.ldr(6, ST, OFF_D_VAL_ALL)
     asm.mov(7, 28)  # t = nk
@@ -517,8 +543,8 @@ def emit_build_split_fold_stats_subroutine(asm: Arm64Asm) -> None:
     asm.ldr(4, ST, OFF_D_VAL_ALL)
     asm.add(4, 4, 2, shift_lsl=3)  # x4 = dk
 
-    asm.eor_v16b(0, 0, 0)  # vsy
-    asm.eor_v16b(1, 1, 1)  # vsd
+    asm.movi_v16b(0, 0)  # vsy
+    asm.movi_v16b(1, 0)  # vsd
     asm.mov(5, 3)
     asm.mov(6, 4)
     asm.mov(7, 26)  # rem = nkp
@@ -556,12 +582,12 @@ def emit_build_split_fold_stats_subroutine(asm: Arm64Asm) -> None:
     asm.b_cond("hs", "_bfs_k_next")
 
     for v in (0, 1, 2, 3, 4, 5):
-        asm.eor_v16b(v, v, v)
+        asm.movi_v16b(v, 0)
     asm.mov(5, 3)  # yk
     asm.mov(6, 4)  # dk
     asm.mov(7, 26)  # rem = nkp
-    asm.label("_bfs_jt_loop")
     asm.cbz(7, "_bfs_jt_done")
+    asm.label("_bfs_jt_loop")
     asm.ldp_q_post(6, 7, 12, 32)  # x0, x1
     asm.ldp_q_post(16, 17, 5, 32)  # y0, y1
     asm.ldp_q_post(18, 19, 6, 32)  # d0, d1
@@ -571,8 +597,8 @@ def emit_build_split_fold_stats_subroutine(asm: Arm64Asm) -> None:
     asm.fmla_2d(3, 7, 17)
     asm.fmla_2d(4, 6, 18)
     asm.fmla_2d(5, 7, 19)
-    asm.sub_imm(7, 7, 4)
-    asm.b("_bfs_jt_loop")
+    asm.subs_imm(7, 7, 4)
+    asm.b_cond("ne", "_bfs_jt_loop")
     asm.label("_bfs_jt_done")
     asm.fadd_2d(0, 0, 1)
     asm.fadd_2d(2, 2, 3)
@@ -652,7 +678,7 @@ def emit_form_train_gram_and_rhs_subroutine(asm: Arm64Asm) -> None:
     asm.add(10, 10, 24, shift_lsl=3)
     asm.ldr(11, ST, OFF_CD_TR)
 
-    asm.eor_v16b(11, 11, 11)  # d11 = 0.0
+    asm.movi_v16b(11, 0)  # d11 = 0.0
     asm.movz(12, 0)  # j = 0
     asm.label("_ftg_v_loop")
     asm.cmp(12, 23)
@@ -829,7 +855,7 @@ def emit_cd_lasso_cov_subroutine(asm: Arm64Asm) -> None:
 
     def _emit_coord_sweep(tag: str, check_active: bool) -> None:
         # Uses d8 = max_rel, d9 = l1, d10 = -l1, d11 = l2, d12 = 1.0, x14 = P_pad*8, x27 = j
-        asm.eor_v16b(8, 8, 8)  # max_rel = 0.0
+        asm.movi_v16b(8, 0)  # max_rel = 0.0
         asm.movz(27, 0)
         asm.mov(5, 25)  # x5 = row = gram_tr (incremented by x14 each j)
         asm.label(f"{tag}_j_loop")
@@ -860,7 +886,7 @@ def emit_cd_lasso_cov_subroutine(asm: Arm64Asm) -> None:
         asm.fmadd_d(16, 1, 4, 16)  # d16 = rho = c[j] - g[j] + g_jj * old_b
 
         # new_b = 0.0 if denom == 0 else soft_threshold(rho, l1) / denom
-        asm.eor_v16b(6, 6, 6)  # d6 = new_b = 0.0
+        asm.movi_v16b(6, 0)  # d6 = new_b = 0.0
         asm.fcmp_d_zero(3)
         asm.b_cond("le", f"{tag}_got_new")
         asm.fcmp_d(16, 9)  # cmp rho, l1
@@ -1034,9 +1060,9 @@ def emit_compute_plr_score_subroutine(asm: Arm64Asm) -> None:
     asm.ldr(4, ST, OFF_YC)
     asm.ldr(5, ST, OFF_DC)
 
-    asm.eor_v16b(0, 0, 0)  # num
-    asm.eor_v16b(1, 1, 1)  # den
-    asm.eor_v16b(2, 2, 2)  # sse_y
+    asm.movi_v16b(0, 0)  # num
+    asm.movi_v16b(1, 0)  # den
+    asm.movi_v16b(2, 0)  # sse_y
     asm.movz(6, 0)
     asm.label("_plr_l1")
     asm.cmp(6, 3)
@@ -1086,7 +1112,7 @@ def emit_compute_plr_score_subroutine(asm: Arm64Asm) -> None:
     asm.str_d(7, ST, OFF_TMP_RMSE_D)
 
     # Second pass: psi_i = (yt - theta * dt) * dt, s_psi2 = sum(psi^2)
-    asm.eor_v16b(0, 0, 0)  # s_psi2
+    asm.movi_v16b(0, 0)  # s_psi2
     asm.movz(6, 0)
     asm.label("_plr_l2")
     asm.cmp(6, 3)
@@ -1265,7 +1291,7 @@ def emit_boot_gemm_tile_subroutine(asm: Arm64Asm) -> None:
 
     # Running max_abs[0..3] in d20..d23
     for v in (20, 21, 22, 23):
-        asm.eor_v16b(v, v, v)
+        asm.movi_v16b(v, 0)
 
     asm.movz(25, 0)  # g = 0
     asm.label("_bg_g_loop")
@@ -1281,11 +1307,11 @@ def emit_boot_gemm_tile_subroutine(asm: Arm64Asm) -> None:
     asm.add(5, 4, 22)  # x3
 
     for v in range(8, 16):
-        asm.eor_v16b(v, v, v)
+        asm.movi_v16b(v, 0)
 
     asm.mov(6, 21)  # t_rem = N_pad
-    asm.label("_bg_t_loop")
     asm.cbz(6, "_bg_t_done")
+    asm.label("_bg_t_loop")
     asm.ldp_q_post(0, 1, 0, 32)
     asm.ldp_q_post(2, 3, 1, 32)
     asm.ldp_q_post(4, 5, 2, 32)
@@ -1311,8 +1337,8 @@ def emit_boot_gemm_tile_subroutine(asm: Arm64Asm) -> None:
     asm.fmla_2d(14, 3, 17)
     asm.fmla_2d(15, 3, 19)
 
-    asm.sub_imm(6, 6, 4)
-    asm.b("_bg_t_loop")
+    asm.subs_imm(6, 6, 4)
+    asm.b_cond("ne", "_bg_t_loop")
 
     asm.label("_bg_t_done")
     # Row g -> max_abs[0..3] via NaN-propagating fmax_d
@@ -1624,7 +1650,6 @@ def build_dml_arm64(out_path: pathlib.Path) -> dict:
 
     # Shared FP64 constants
     asm.add_f64_const("_c_one", 1.0)
-    asm.add_f64_const("_c_neg_one", -1.0)
     asm.add_f64_const("_c_eps14", 1e-14)
     asm.add_f64_const("_c_1000", 1000.0)
     asm.add_f64_const("_c_1p96", 1.96)
@@ -1979,8 +2004,8 @@ def build_dml_arm64(out_path: pathlib.Path) -> dict:
     asm.ldr(25, ST, OFF_X_IN)
     asm.ldr(26, ST, OFF_X_MEAN)
 
-    asm.eor_v16b(8, 8, 8)  # y_mean
-    asm.eor_v16b(9, 9, 9)  # d_mean
+    asm.movi_v16b(8, 0)  # y_mean
+    asm.movi_v16b(9, 0)  # d_mean
     asm.movz(27, 0)  # i = 0
     asm.label("_cen_sum_i")
     asm.cmp(27, 20)
@@ -2061,8 +2086,8 @@ def build_dml_arm64(out_path: pathlib.Path) -> dict:
     asm.ldr(20, ST, OFF_K)
     asm.ldr(21, ST, OFF_P_PAD)
     asm.mul(22, 21, 21)  # P_pad^2
-    asm.eor_v16b(8, 8, 8)  # sy_tot
-    asm.eor_v16b(9, 9, 9)  # sd_tot
+    asm.movi_v16b(8, 0)  # sy_tot
+    asm.movi_v16b(9, 0)  # sd_tot
     asm.movz(23, 0)  # k = 0
     asm.label("_tot_k_loop")
     asm.cmp(23, 20)
@@ -2295,9 +2320,8 @@ def build_dml_arm64(out_path: pathlib.Path) -> dict:
     asm.mov_imm64(27, 0x9E3779B97F4A7C15)
     asm.mov_imm64(28, 0xBF58476D1CE4E5B9)
     asm.mov_imm64(15, 0x94D049BB133111EB)
-    asm.ldr_d_lit(6, "_c_one")
-    asm.ldr_d_lit(7, "_c_neg_one")
-    asm.eor_v16b(5, 5, 5)  # 0.0
+    asm.mov_imm64(8, 0xBFF0000000000000)  # IEEE-754 -1.0 bits (XOR bit 63 -> +1.0)
+    asm.movi_v16b(5, 0)  # 0.0
 
     asm.movz(10, 0)  # r = 0
     asm.label("_boot_r_loop")
@@ -2328,19 +2352,36 @@ def build_dml_arm64(out_path: pathlib.Path) -> dict:
     asm.movz(1, 64)
     asm.label("_boot_lim_ok")
 
-    asm.label("_boot_bit_loop")
-    asm.cbz(1, "_boot_w_next")
-    # Check bit 0 of x0 via tbnz bit 0!
-    asm.tbnz(0, 0, "_boot_bit_pos")
-    asm.str_d_post(7, 12, 8)  # -1.0
-    asm.b("_boot_bit_adv")
-    asm.label("_boot_bit_pos")
-    asm.str_d_post(6, 12, 8)  # +1.0
-    asm.label("_boot_bit_adv")
+    # Branchless Rademacher bit unpacking: 0xBFF0... ^ (bit << 63) -> exact IEEE-754 -1.0 / +1.0
+    # Eliminates ~9.9M 50%-mispredicted tbnz branches across B * N = 19.83M SplitMix64 bits.
+    asm.add(13, 13, 1)
+    asm.cmp_imm(1, 64)
+    asm.b_cond("ne", "_boot_bit_tail")
+    asm.movz(9, 16)
+    asm.label("_boot_bit_4")
+    asm.eor_reg(2, 8, 0, shift_lsl=63)
     asm.lsr_imm(0, 0, 1)
-    asm.add_imm(13, 13, 1)
-    asm.sub_imm(1, 1, 1)
-    asm.b("_boot_bit_loop")
+    asm.eor_reg(3, 8, 0, shift_lsl=63)
+    asm.lsr_imm(0, 0, 1)
+    asm.stp_post(2, 3, 12, 16)
+    asm.eor_reg(2, 8, 0, shift_lsl=63)
+    asm.lsr_imm(0, 0, 1)
+    asm.eor_reg(3, 8, 0, shift_lsl=63)
+    asm.lsr_imm(0, 0, 1)
+    asm.stp_post(2, 3, 12, 16)
+    asm.subs_imm(9, 9, 1)
+    asm.b_cond("ne", "_boot_bit_4")
+    asm.b("_boot_w_next")
+
+    asm.label("_boot_bit_tail")
+    asm.cbz(1, "_boot_w_next")
+    asm.label("_boot_bit_loop")
+    asm.eor_reg(2, 8, 0, shift_lsl=63)
+    asm.lsr_imm(0, 0, 1)
+    asm.str(2, 12, 0)
+    asm.add_imm(12, 12, 8)
+    asm.subs_imm(1, 1, 1)
+    asm.b_cond("ne", "_boot_bit_loop")
 
     asm.label("_boot_w_next")
     asm.add_imm(14, 14, 1)
@@ -2534,7 +2575,7 @@ def build_dml_arm64(out_path: pathlib.Path) -> dict:
     asm.ldr(22, ST, OFF_SPLIT_SES)
     asm.ldr(23, ST, OFF_SORT_BUF)
 
-    asm.eor_v16b(8, 8, 8)  # sum_theta
+    asm.movi_v16b(8, 0)  # sum_theta
     asm.movz(24, 0)
     asm.label("_agg_cp")
     asm.cmp(24, 20)
